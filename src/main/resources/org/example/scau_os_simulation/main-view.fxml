@@ -31,7 +31,7 @@
 <!-- 根容器：使用StackPane实现壁纸底层 + 桌面内容上层的布局结构 -->
 <StackPane fx:id="rootStackPane" styleClass="desktop-background"
            prefHeight="800.0" prefWidth="1200.0"
-           xmlns="http://javafx.com/javafx/17.0.6" xmlns:fx="http://javafx.com/fxml/1"
+           xmlns="http://javafx.com/javafx/27.0.1.1" xmlns:fx="http://javafx.com/fxml/1"
            fx:controller="org.example.scau_os_simulation.controller.MainController">
 
     <!-- 引入样式文件：全局样式 + 桌面专属样式 -->
