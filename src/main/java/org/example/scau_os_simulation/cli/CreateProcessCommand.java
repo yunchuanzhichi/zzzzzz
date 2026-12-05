@@ -62,7 +62,8 @@ public class CreateProcessCommand implements Runnable
             }
         }
 
-        var p = kernel.getProcessManager().createProcess(name, priority, exec);
+        var pm = kernel.getProcessManager();
+        var p = pm.createProcess(name, priority, exec);
 
         if (p != null)
         {
@@ -73,7 +74,10 @@ public class CreateProcessCommand implements Runnable
                     ", 源文件: " + resolvedPath + ")");
         } else
         {
-            kernel.printToTerminal("进程创建失败: 可能已达 10 个 PCB 上限或 512B 内存不足");
+            String msg = pm.getLastCreateMessage();
+            kernel.printToTerminal(msg == null || msg.isEmpty()
+                    ? "进程创建失败: 可能已达 10 个 PCB 上限或 512B 内存不足"
+                    : msg);
         }
     }
 }

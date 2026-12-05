@@ -183,22 +183,20 @@ public class Kernel
             fileSystemManager.createExecutable("/sys/exe", "prd.e", new ProducerConsumerExecutable("producer", 1, 8));
             fileSystemManager.createExecutable("/sys/exe", "cns.e", new ProducerConsumerExecutable("consumer", 1, 8));
 
-            // 6. 启动初始进程（加载 6 个常驻示例可执行文件，共占用 201B <= 512B）
-            for (int i = 0; i < 3; i++)
-            {
-                char dev = devCodes[i];
-                Executable exec1 = fileSystemManager.loadExecutable("/sys/exe/" + execCpuNames[i]);
-                processManager.createProcess("计算型_" + dev, 1, exec1);
-
-                Executable exec2 = fileSystemManager.loadExecutable("/sys/exe/" + execIoNames[i]);
-                processManager.createProcess("阻塞型_" + dev, 2, exec2);
-            }
+            // 6. 按 PDF 要求：初始从预置可执行文件中随机选择 1 个创建进程，运行中再由调度器每隔随机时间产生新进程
+            String[] startupExecPool = {"p1a.e", "p2a.e", "p3b.e", "p4b.e", "p5c.e", "p6c.e", "p7m.e", "p8d.e"};
+            String firstExecName = startupExecPool[new java.util.Random().nextInt(startupExecPool.length)];
+            Executable firstExec = fileSystemManager.loadExecutable("/sys/exe/" + firstExecName);
+            String firstProcName = firstExecName.endsWith(".e")
+                    ? firstExecName.substring(0, firstExecName.length() - 2)
+                    : firstExecName;
+            processManager.createProcess(firstProcName, 1, firstExec);
 
             // 7. 初始化调度器（关联进程管理器和设备管理器）
             scheduler = new Scheduler(processManager, deviceManager);
 
             // 记录内核初始化完成日志
-            logOutput("内核初始化完成 (7 个目录 / 18 个文件 / 10 个 .e 可执行文件)");
+            logOutput("内核初始化完成 (7 个目录 / 18 个文件 / 10 个 .e，初始随机加载: " + firstExecName + ")");
 
         } catch (Exception e)
         {

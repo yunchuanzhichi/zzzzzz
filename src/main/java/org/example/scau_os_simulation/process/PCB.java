@@ -15,6 +15,9 @@ import javafx.beans.property.StringProperty;
  * 4. 寄存器模拟：模拟CPU寄存器（AX通用寄存器、PC程序计数器、IR指令寄存器）
  */
 public class PCB {
+    /** PDF 规定的默认时间片长度：6 个时钟周期 */
+    public static final int DEFAULT_TIME_SLICE = 6;
+
     private int pid;
     private int pcbSlot = -1; // 系统区 PCB 槽位索引 (0..9)，-1 表示未占槽位（如闲逛进程）
     private final String name;
@@ -38,7 +41,7 @@ public class PCB {
     /** IR指令寄存器：存储当前正在执行的指令 */
     private String ir;
 
-    /** 时间片剩余时长：进程每次占用CPU的最大时间，用完后触发调度（初始值10） */
+    /** 时间片剩余时长：进程每次占用CPU的最大时间，用完后触发调度（初始值6） */
     private int timeSlice;
     /** 阻塞原因：记录进程阻塞的具体原因（如"等待磁盘IO"、"等待内存分配"） */
     private String blockReason;
@@ -68,7 +71,7 @@ public class PCB {
         this.ir = "";        // 指令寄存器初始为空
 
         // 调度字段初始化
-        this.timeSlice = 10; // 初始时间片10个单位
+        this.timeSlice = DEFAULT_TIME_SLICE; // 初始时间片 6 个单位
         this.blockReason = "";// 初始无阻塞原因
         this.totalRemainingTime = 0; // 初始剩余运行时间0
     }
@@ -184,8 +187,8 @@ public class PCB {
     // ========================== 时间片管理 - Getter/核心逻辑 ==========================
     /** 获取剩余时间片时长 */
     public int getTimeSlice() { return timeSlice; }
-    /** 重置时间片（进程获得CPU执行权时，恢复为初始值10） */
-    public void resetTimeSlice() { this.timeSlice = 10; }
+    /** 重置时间片（进程获得CPU执行权时，恢复为初始值6） */
+    public void resetTimeSlice() { this.timeSlice = DEFAULT_TIME_SLICE; }
     /** 减少时间片（CPU执行一个周期后调用，最小为0） */
     public void decTimeSlice() { this.timeSlice = Math.max(0, this.timeSlice - 1); }
 

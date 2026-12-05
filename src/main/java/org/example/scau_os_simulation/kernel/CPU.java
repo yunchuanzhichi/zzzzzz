@@ -6,200 +6,295 @@ import org.example.scau_os_simulation.process.Process;
 
 /**
  * CPU模拟器类
- * 功能：模拟CPU执行指令的逻辑，包括指令解析、寄存器操作、时间片管理、进程调度触发以及设备请求/信号量同步处理
- * 设计思路：采用"解释型"执行方式，逐条读取并执行进程的指令，通过与进程管理器/设备管理器/同步管理器的交互完成OS核心调度逻辑
+ * 功能：模拟全局 CPU 寄存器（AX、PC、IR、PSW）、3 位中断检测与现场保存/恢复，
+ * 从 512B 用户区字节数组读取 1 字节指令并解释执行。
  */
 public class CPU
 {
-    /**
-     * 进程管理器引用：用于获取当前运行进程、执行进程终止/阻塞/调度等操作
-     * CPU本身不管理进程队列，仅通过进程管理器完成进程状态的修改和切换
-     */
-    private final ProcessManager processManager;
+    /** PSW 中断位定义：bit0=end 软中断，bit1=时间片到时钟中断，bit2=设备 I/O 中断 */
+    public static final int PSW_END_INTERRUPT = 1;
+    public static final int PSW_TIME_INTERRUPT = 1 << 1;
+    public static final int PSW_IO_INTERRUPT = 1 << 2;
 
-    /**
-     * 设备管理器引用：用于处理设备请求（如I/O请求），完成进程与设备的交互逻辑
-     * 当CPU执行设备指令时，通过设备管理器发起请求并处理阻塞逻辑
-     */
+    /** 全局模拟 CPU 寄存器：AX(累加器)、PC(程序计数器)、IR(指令寄存器)、PSW(程序状态字) */
+    private int ax = 0;
+    private int pc = 0;
+    private String ir = "";
+    private volatile int psw = 0;
+    private volatile int lastInterruptSnapshot = 0;
+    private int pendingEndPid = -1;
+
+    private final ProcessManager processManager;
     private final DeviceManager deviceManager;
 
-    /**
-     * CPU构造函数：初始化CPU与进程管理器、设备管理器的关联
-     * @param pm 进程管理器实例（由内核初始化并传入，保证系统内唯一）
-     * @param dm 设备管理器实例（由内核初始化并传入，保证系统内唯一）
-     */
     public CPU(ProcessManager pm, DeviceManager dm)
     {
         this.processManager = pm;
         this.deviceManager = dm;
     }
 
+    public synchronized int getAx() { return ax; }
+    public synchronized int getPc() { return pc; }
+    public synchronized String getIr() { return ir; }
+    public synchronized int getPsw() { return psw; }
+
     /**
-     * 核心方法：执行一条CPU指令（单次指令周期）
-     * 执行流程：
-     * 1. 获取当前运行进程，无进程则CPU空转返回
-     * 2. 从进程的可执行文件中读取PC指向的指令，写入PCB的IR寄存器
-     * 3. 按指令类型解析执行：处理进程终止、数据操作、设备请求、信号量同步等逻辑
-     * 4. 管理时间片消耗，时间片耗尽时触发进程轮转调度
-     * 5. 处理进程阻塞/终止后的调度切换，保证CPU持续工作
+     * 获取用于界面展示的 PSW 3 位状态说明（当前位 + 最近触发的中断位）
+     */
+    public synchronized String getPswDisplay()
+    {
+        int active = this.psw;
+        String bits = String.format("%d%d%d",
+                (active & PSW_IO_INTERRUPT) != 0 ? 1 : 0,
+                (active & PSW_TIME_INTERRUPT) != 0 ? 1 : 0,
+                (active & PSW_END_INTERRUPT) != 0 ? 1 : 0);
+        int shown = active != 0 ? active : lastInterruptSnapshot;
+        if (shown == 0) {
+            return bits + " (无中断)";
+        }
+        StringBuilder sb = new StringBuilder(bits).append(" (");
+        if ((shown & PSW_IO_INTERRUPT) != 0) sb.append("IO ");
+        if ((shown & PSW_TIME_INTERRUPT) != 0) sb.append("TIME ");
+        if ((shown & PSW_END_INTERRUPT) != 0) sb.append("END ");
+        return sb.toString().trim() + ")";
+    }
+
+    /**
+     * 保存 CPU 现场到目标 PCB（不含栈）
+     */
+    public synchronized void saveContext(PCB pcb)
+    {
+        if (pcb == null) return;
+        pcb.setAx(this.ax);
+        pcb.setPc(this.pc);
+        pcb.setIr(this.ir);
+    }
+
+    /**
+     * 从目标 PCB 恢复现场到 CPU 全局寄存器
+     */
+    public synchronized void restoreContext(PCB pcb)
+    {
+        if (pcb == null) {
+            this.ax = 0;
+            this.pc = 0;
+            this.ir = "";
+            return;
+        }
+        this.ax = pcb.getAx();
+        this.pc = pcb.getPc();
+        this.ir = pcb.getIr();
+    }
+
+    /**
+     * 置位 PSW 中断标志位
+     */
+    public synchronized void raiseInterrupt(int interruptMask)
+    {
+        this.psw |= interruptMask;
+    }
+
+    /**
+     * 执行指令前响应并清零 PSW 3 个中断 bit（I/O 完成中断、end 软中断、时间片时钟中断）
+     */
+    public void handleInterrupts()
+    {
+        int pending;
+        int endPid;
+        synchronized (this) {
+            pending = this.psw;
+            endPid = this.pendingEndPid;
+            if (pending != 0) {
+                this.lastInterruptSnapshot = pending;
+            }
+            if ((pending & PSW_IO_INTERRUPT) != 0) {
+                this.psw &= ~PSW_IO_INTERRUPT;
+            }
+            if ((pending & PSW_END_INTERRUPT) != 0) {
+                this.psw &= ~PSW_END_INTERRUPT;
+                this.pendingEndPid = -1;
+            }
+            if ((pending & PSW_TIME_INTERRUPT) != 0) {
+                this.psw &= ~PSW_TIME_INTERRUPT;
+            }
+        }
+
+        // 1. 响应设备 I/O 完成中断：唤醒完成 I/O 的进程进入就绪队列
+        if ((pending & PSW_IO_INTERRUPT) != 0) {
+            for (Integer pid : deviceManager.pollCompletedPids()) {
+                processManager.onDeviceComplete(pid);
+            }
+        }
+
+        // 2. 响应 end 软中断：显示结果并调用 destroy() 撤销进程及调度
+        if ((pending & PSW_END_INTERRUPT) != 0 && endPid >= 0) {
+            Process p = processManager.findProcess(endPid);
+            if (p != null) {
+                saveContext(p.getPcb());
+                Kernel.getInstance().logOutput("✔ 进程 PID=" + endPid + " (" + p.getPcb().getName() + ") 结束，AX=" + p.getPcb().getAx());
+                processManager.terminateProcess(endPid);
+            }
+        }
+
+        // 3. 响应时间片到时钟中断：保存现场并轮转调度下一个进程
+        if ((pending & PSW_TIME_INTERRUPT) != 0) {
+            Process cur = processManager.getRunning();
+            if (cur != null && cur.getPcb().getPid() != -1 && cur.getPcb().getTimeSlice() == 0) {
+                saveContext(cur.getPcb());
+                processManager.onTimeSliceEnd();
+            }
+        }
+    }
+
+    /**
+     * 核心方法：执行一条 CPU 指令（执行前先查 PSW 3 个中断 bit）
      */
     public void executeOne()
     {
-        // 1. 获取当前运行进程：若系统无运行进程（如所有进程阻塞/终止），CPU空转
+        // 1. 执行指令前先检查并处理 PSW 中断位
+        handleInterrupts();
+
+        // 2. 获取当前运行进程
         Process running = processManager.getRunning();
         if (running == null) {
             return;
         }
 
-        // 2. 读取进程的PCB和当前指令：PC（程序计数器）指向主存中当前 1 字节指令
         PCB pcb = running.getPcb();
+
+        // 闲逛进程 (PID = -1)：持续循环空转，绝不越界触发 end 结束刷屏
+        if (pcb.getPid() == -1) {
+            var idleExec = running.getExecutable();
+            int len = (idleExec == null) ? 0 : idleExec.length();
+            String idleInstr = "x=0";
+            if (len > 0) {
+                int idx = Math.floorMod(this.pc, len);
+                idleInstr = idleExec.fetch(idx);
+                this.pc = (idx + 1) % len;
+            }
+            this.ir = idleInstr;
+            if ("x++".equals(idleInstr)) {
+                this.ax = Math.min(255, this.ax + 1);
+            } else if ("x--".equals(idleInstr)) {
+                this.ax = Math.max(0, this.ax - 1);
+            } else if (idleInstr.startsWith("x=")) {
+                try {
+                    this.ax = Math.max(0, Math.min(255, Integer.parseInt(idleInstr.substring(2))));
+                } catch (Exception ignored) {}
+            }
+            saveContext(pcb);
+            return;
+        }
+
+        // 3. 取指：优先从 512B 用户区字节数组读取 1 字节指令并解码
         String instr;
         if (pcb.getMemoryBlock() != null) {
-            int pc = pcb.getPc();
-            if (pc >= 0 && pc < pcb.getMemorySize()) {
-                byte op = Kernel.getInstance().getMemoryManager().getMemory().read(pcb.getMemoryBlock().getStartAddress() + pc);
+            if (this.pc >= 0 && this.pc < pcb.getMemorySize()) {
+                byte op = Kernel.getInstance().getMemoryManager().getMemory().read(pcb.getMemoryBlock().getStartAddress() + this.pc);
                 instr = org.example.scau_os_simulation.process.Executable.decodeInstruction(op);
             } else {
                 instr = "end";
             }
         } else {
-            // 闲逛进程无用户内存块，直接从其 Executable 取指
-            instr = running.getExecutable() == null ? "end" : running.getExecutable().fetch(pcb.getPc());
+            instr = running.getExecutable() == null ? "end" : running.getExecutable().fetch(this.pc);
         }
-        pcb.setIr(instr); // 将当前指令写入IR（指令寄存器），用于调试和状态显示
+        this.ir = instr;
 
-        // 3. 指令解析与执行：按指令类型分支处理
-        // 3.1 终止指令：end - 终止当前进程并触发调度
+        // 4. 按指令类型执行
+        // 4.1 end 软中断：置 PSW 的 end 中断位，由下一周期 CPU() 前置中断检查统一销毁与显示结果
         if (instr.startsWith("end"))
         {
-            // 记录进程终止日志，包含PID和最终AX寄存器值
-            Kernel.getInstance().logOutput("进程 PID=" + pcb.getPid() + " 结束，AX=" + pcb.getAx());
-            // 通知进程管理器终止该进程（移除队列、释放资源）
-            processManager.terminateProcess(pcb.getPid());
-            // 终止进程后直接返回，进程管理器内部会触发下一个进程调度
+            saveContext(pcb);
+            synchronized (this) {
+                this.pendingEndPid = pcb.getPid();
+                this.psw |= PSW_END_INTERRUPT;
+            }
             return;
         }
 
-        // 3.2 赋值指令：x=NN（支持0-255的数值）- 设置AX寄存器值
-        // 正则匹配规则：[a-zA-Z]=\\d{1,3} 匹配字母=数字（1-3位），如x=12、a=255
+        // 4.2 赋值指令：x=NN（0..255）
         if (instr.contains("=") && instr.matches("[a-zA-Z]=\\d{1,3}"))
         {
-            // 提取等号后的数值字符串
             String num = instr.substring(instr.indexOf('=') + 1);
-            try
-            {
-                // 将数值转换为整数并设置AX寄存器
-                pcb.setAx(Integer.parseInt(num));
-            } catch (Exception ignored)
-            {
-                // 数值转换失败时忽略（容错处理：视为空操作）
-            }
-            pcb.setPc(pcb.getPc() + 1); // PC+1：指向下一条指令
-            pcb.decTimeSlice(); // 时间片-1：消耗一个CPU周期
-            // 时间片耗尽时，通知进程管理器执行轮转调度
-            if (pcb.getTimeSlice() == 0) {
-                processManager.onTimeSliceEnd();
-            }
+            try {
+                this.ax = Math.max(0, Math.min(255, Integer.parseInt(num)));
+            } catch (Exception ignored) {}
+            advanceNormalInstruction(pcb);
             return;
         }
 
-        // 3.3 自增指令：x++ - AX寄存器值+1
+        // 4.3 自增指令：x++
         if (instr.endsWith("++"))
         {
-            pcb.setAx(pcb.getAx() + 1); // AX寄存器自增
-            pcb.setPc(pcb.getPc() + 1); // PC指向下一条指令
-            pcb.decTimeSlice(); // 消耗时间片
-            // 时间片耗尽触发调度
-            if (pcb.getTimeSlice() == 0) {
-                processManager.onTimeSliceEnd();
-            }
+            this.ax = Math.min(255, this.ax + 1);
+            advanceNormalInstruction(pcb);
             return;
         }
 
-        // 3.4 自减指令：x-- - AX寄存器值-1
+        // 4.4 自减指令：x--
         if (instr.endsWith("--"))
         {
-            pcb.setAx(pcb.getAx() - 1); // AX寄存器自减
-            pcb.setPc(pcb.getPc() + 1); // PC指向下一条指令
-            pcb.decTimeSlice(); // 消耗时间片
-            // 时间片耗尽触发调度
-            if (pcb.getTimeSlice() == 0) {
-                processManager.onTimeSliceEnd();
-            }
+            this.ax = Math.max(0, this.ax - 1);
+            advanceNormalInstruction(pcb);
             return;
         }
 
-        // 3.5 设备请求指令：!A3、!B5 等（格式：! + 设备 A/B/C + 1 位整数时间 1..9）
+        // 4.5 设备请求指令：!A3、!B5 等（即使有空闲设备也必须阻塞）
         if (instr.matches("![ABC][1-9]"))
         {
-            // 提取设备类型字符（第2个字符）
             char dev = instr.charAt(1);
-
-            // 【修改】提取占用时间（从第3个字符开始截取到末尾，支持多位数）
             int t = Integer.parseInt(instr.substring(2));
-
-            // 转换为设备类型枚举
             DeviceType type = dev == 'A' ? DeviceType.A : (dev == 'B' ? DeviceType.B : DeviceType.C);
 
-            // 关键：阻塞前先推进 PC，确保保存的上下文指向下一条指令
-            pcb.setPc(pcb.getPc() + 1);
+            // 阻塞前先推进 PC 并保存现场到 PCB，确保阻塞恢复后从下一条指令继续执行
+            this.pc++;
+            saveContext(pcb);
 
-            // requestDevice 内部已调用 onProcessBlocked 完成阻塞与一次 scheduleNext 切换，不能再重复调度
+            // requestDevice 内部会调用 onProcessBlocked 完成阻塞与一次 scheduleNext（切新进程并恢复现场）
             deviceManager.requestDevice(pcb.getPid(), type, t);
             return;
         }
 
-        // 3.6 信号量等待指令：wait(信号量名) - 申请信号量，若不可用则阻塞
+        // 4.6 信号量等待指令：wait(信号量名)
         if (instr.startsWith("wait(") && instr.endsWith(")"))
         {
-            // 提取信号量名称（去掉wait(和)）
             String semaphoreName = instr.substring(5, instr.length() - 1);
-            // 向同步管理器发起wait操作：返回是否成功获取信号量
             boolean acquired = Kernel.getInstance().getSyncManager().wait(semaphoreName, pcb.getPid());
             if (!acquired)
             {
-                // 未获取到信号量：设置进程阻塞原因，并通知进程管理器处理阻塞
                 pcb.setBlockReason("等待信号量:" + semaphoreName);
+                saveContext(pcb);
                 processManager.onProcessBlocked(pcb.getPid());
-                return; // 阻塞后直接返回，CPU切换到其他进程
+                return;
             }
-            // 成功获取信号量：执行常规指令处理
-            pcb.setPc(pcb.getPc() + 1);
-            pcb.decTimeSlice();
-            if (pcb.getTimeSlice() == 0) {
-                processManager.onTimeSliceEnd();
-            }
+            advanceNormalInstruction(pcb);
             return;
         }
 
-        // 3.7 信号量释放指令：signal(信号量名) - 释放信号量，唤醒等待进程
+        // 4.7 信号量释放指令：signal(信号量名)
         if (instr.startsWith("signal(") && instr.endsWith(")"))
         {
-            // 提取信号量名称（去掉signal(和)）
             String semaphoreName = instr.substring(7, instr.length() - 1);
-            // 向同步管理器发起signal操作：返回被唤醒的进程PID（无则为-1）
             int awakenedPid = Kernel.getInstance().getSyncManager().signal(semaphoreName);
             if (awakenedPid != -1)
             {
-                // 唤醒进程：通知进程管理器将其从阻塞态转为就绪态
                 processManager.onDeviceComplete(awakenedPid);
             }
-            // 释放信号量后执行常规指令处理
-            pcb.setPc(pcb.getPc() + 1);
-            pcb.decTimeSlice();
-
-            if (pcb.getTimeSlice() == 0) {
-                processManager.onTimeSliceEnd();
-            }
+            advanceNormalInstruction(pcb);
             return;
         }
 
-        // 3.8 默认操作：未识别指令（空操作）- 仅消耗时间片和PC前移
-        pcb.setPc(pcb.getPc() + 1); // PC指向下一条指令
-        pcb.decTimeSlice(); // 消耗时间片
-        // 时间片耗尽触发调度
+        // 4.8 默认操作
+        advanceNormalInstruction(pcb);
+    }
+
+    private void advanceNormalInstruction(PCB pcb)
+    {
+        this.pc++;
+        pcb.decTimeSlice();
+        saveContext(pcb);
         if (pcb.getTimeSlice() == 0) {
-            processManager.onTimeSliceEnd();
+            raiseInterrupt(PSW_TIME_INTERRUPT);
         }
     }
 }

@@ -21,8 +21,19 @@ public class ProcessManager
 {
     public static final int MAX_PCB_COUNT = 10;
 
+    /** 调度策略：默认按 PDF 要求采用时间片轮转（RR），可选保留优先级老化 */
+    public enum SchedulingPolicy {
+        ROUND_ROBIN,
+        PRIORITY_AGING
+    }
+
+    private SchedulingPolicy schedulingPolicy = SchedulingPolicy.ROUND_ROBIN;
+
+    /** 系统区固定大小 PCB 数组（最多 10 个 PCB） */
+    private final PCB[] pcbTable = new PCB[MAX_PCB_COUNT];
+
     /**
-     * 系统中所有进程的总列表
+     * 系统中所有活动进程的列表（与 pcbTable 槽位保持同步，供 UI 展示）
      */
     private final List<Process> processes;
 
@@ -44,8 +55,35 @@ public class ProcessManager
     private int nextPid = 0;
 
 
+    /**
+     * 等待装入 512B 用户区内存的挂起进程请求
+     */
+    public static class PendingProcess
+    {
+        private final String name;
+        private final int priority;
+        private final Executable executable;
+        private final int memorySize;
+
+        public PendingProcess(String name, int priority, Executable executable, int memorySize)
+        {
+            this.name = name;
+            this.priority = priority;
+            this.executable = executable;
+            this.memorySize = memorySize;
+        }
+
+        public String getName() { return name; }
+        public int getPriority() { return priority; }
+        public Executable getExecutable() { return executable; }
+        public int getMemorySize() { return memorySize; }
+    }
+
     private final List<Process> readyQueue = new ArrayList<>();
     private final Deque<Process> blockedQueue = new ArrayDeque<>();
+    private final Deque<PendingProcess> waitingMemoryQueue = new ArrayDeque<>();
+    private boolean lastCreateQueued = false;
+    private String lastCreateMessage = "";
 
     private Process running;
     private final Process idleProcess;
@@ -106,6 +144,20 @@ public class ProcessManager
 
     public synchronized Deque<Integer> getFreePcbSlots() { return new ArrayDeque<>(freePcbSlots); }
 
+    public synchronized List<PendingProcess> getWaitingMemoryQueue() { return new ArrayList<>(waitingMemoryQueue); }
+
+    public synchronized PCB[] getPcbTable() { return Arrays.copyOf(pcbTable, pcbTable.length); }
+
+    public synchronized SchedulingPolicy getSchedulingPolicy() { return schedulingPolicy; }
+
+    public synchronized void setSchedulingPolicy(SchedulingPolicy schedulingPolicy) {
+        if (schedulingPolicy != null) this.schedulingPolicy = schedulingPolicy;
+    }
+
+    public synchronized boolean isLastCreateQueued() { return lastCreateQueued; }
+
+    public synchronized String getLastCreateMessage() { return lastCreateMessage; }
+
     /**
      * 检查是否存在闲逛进程
      * @return 存在返回true，否则返回false
@@ -122,45 +174,65 @@ public class ProcessManager
 
     /**
      * 创建新用户进程（严格遵循进程创建原语 create() 逻辑，并修正 PDF 第四步错印）
-     * 1. 向系统区申请空白 PCB（最多 10 个）
-     * 2. 按可执行文件实际大小（每条指令占 1 字节）向 512B 用户区申请动态分区并装入内存
-     * 3. 初始化 PCB 寄存器与槽位
-     * 4. 置为就绪状态并链入就绪队列（非撤销）
+     * 1. 校验程序大小是否超过 512B 用户区总容量
+     * 2. 向系统区申请空白 PCB（最多 10 个）
+     * 3. 按可执行文件实际大小（每条指令占 1 字节）向 512B 用户区申请动态分区；若当前连续空间不足则进入内存等待队列
+     * 4. 装入用户区字节数组并初始化 PCB，置为就绪态链入就绪队列
      */
     public synchronized Process createProcess(String name, int priority, Executable executable)
     {
-        // 第一步：申请空白 PCB
-        if (freePcbSlots.isEmpty())
+        lastCreateQueued = false;
+        lastCreateMessage = "";
+
+        int memorySize = calculateRequiredMemory(executable);
+        int totalUserMem = memoryManager.getMemory() == null ? 0 : memoryManager.getMemory().getSize();
+        if (memorySize > totalUserMem)
         {
-            Kernel.getInstance().printToTerminal("创建失败: 已达最大 PCB 数量上限 (" + MAX_PCB_COUNT + ")");
+            lastCreateMessage = "创建失败: 程序大小 (" + memorySize + " B) 超过 " + totalUserMem + " B 用户区总容量";
+            Kernel.getInstance().printToTerminal(lastCreateMessage);
             return null;
         }
-        int slot = freePcbSlots.pollFirst();
 
-        // 第二步：按可执行文件大小动态申请用户区内存并装入
-        int memorySize = calculateRequiredMemory(executable);
+        // 若当前没有空闲 PCB 槽位，拒绝创建
+        if (freePcbSlots.isEmpty())
+        {
+            lastCreateMessage = "创建失败: 已达最大 PCB 数量上限 (" + MAX_PCB_COUNT + ")";
+            Kernel.getInstance().printToTerminal(lastCreateMessage);
+            return null;
+        }
+
+        // 按可执行文件实际字节数动态申请 512B 用户区；若当前无法满足则等待
         MemoryBlock block = memoryManager.allocateMemory(memorySize);
         if (block == null)
         {
-            // 内存不足，立即归还已申请的空白 PCB 槽位
-            freePcbSlots.addFirst(slot);
-            Kernel.getInstance().printToTerminal("创建失败: 512B 用户区内存不足 (需要 " + memorySize + " B)");
+            waitingMemoryQueue.addLast(new PendingProcess(name, priority, executable, memorySize));
+            lastCreateQueued = true;
+            lastCreateMessage = "内存不足 (需要 " + memorySize + " B，最大连续空闲 "
+                    + memoryManager.getMaxFreeBlockSize() + " B)，'" + name + "' 已进入内存等待队列";
+            Kernel.getInstance().printToTerminal(lastCreateMessage);
             return null;
         }
+
+        int slot = freePcbSlots.pollFirst();
+        return instantiateReadyProcess(name, priority, executable, memorySize, block, slot);
+    }
+
+    private Process instantiateReadyProcess(String name, int priority, Executable executable,
+                                            int memorySize, MemoryBlock block, int slot)
+    {
         if (executable != null) {
             byte[] codeBytes = encodeExecutableForMemory(executable, memorySize);
             memoryManager.getMemory().write(block.getStartAddress(), codeBytes);
         }
 
-        // 第三步：初始化进程控制块（PCB）与进程对象
         PCB pcb = new PCB(nextPid++, name, priority, block);
         pcb.setPcbSlot(slot);
+        pcbTable[slot] = pcb;
         Process process = new Process(pcb);
         if (executable != null) {
             process.setExecutable(executable);
         }
 
-        // 第四步：置为就绪态并链入就绪队列
         processes.add(process);
         process.ready();
         readyQueue.add(process);
@@ -179,6 +251,7 @@ public class ProcessManager
             Kernel.getInstance().getScheduler().wakeUp();
         }
 
+        lastCreateMessage = "进程创建成功 (PID: " + pcb.getPid() + ", 占用 " + memorySize + " B)";
         return process;
     }
 
@@ -219,10 +292,11 @@ public class ProcessManager
         Process process = findProcessInternal(pid);
         if (process != null)
         {
-            // 步骤2：释放进程占用的内存块并回收空白 PCB 槽位
+            // 步骤2：释放进程占用的内存块并回收系统区 PCB 数组槽位
             memoryManager.freeMemory(process.getPcb().getMemoryBlock());
             int slot = process.getPcb().getPcbSlot();
-            if (slot >= 0) {
+            if (slot >= 0 && slot < MAX_PCB_COUNT) {
+                pcbTable[slot] = null;
                 freePcbSlots.addLast(slot);
                 process.getPcb().setPcbSlot(-1);
             }
@@ -243,17 +317,58 @@ public class ProcessManager
             readyQueue.remove(process);
             blockedQueue.remove(process);
 
-            // 步骤7：若终止的是运行中的进程，立即调度下一个进程
+            // 步骤7：释放内存与 PCB 槽位后，尝试装入因内存不足而等待的进程
+            tryAdmitWaitingProcesses();
+
+            // 步骤8：若终止的是运行中的进程，立即调度下一个进程
             if (wasRunning) scheduleNext();
         }
     }
 
     /**
+     * 尝试按 FIFO 顺序将内存等待队列中的挂起进程装入 512B 用户区
+     */
+    public synchronized int tryAdmitWaitingProcesses()
+    {
+        int admitted = 0;
+        while (!waitingMemoryQueue.isEmpty() && !freePcbSlots.isEmpty())
+        {
+            PendingProcess req = waitingMemoryQueue.peekFirst();
+            MemoryBlock block = memoryManager.allocateMemory(req.getMemorySize());
+            if (block == null) {
+                break;
+            }
+            waitingMemoryQueue.pollFirst();
+            int slot = freePcbSlots.pollFirst();
+            Process loaded = instantiateReadyProcess(
+                    req.getName(), req.getPriority(), req.getExecutable(),
+                    req.getMemorySize(), block, slot
+            );
+            Kernel.getInstance().printToTerminal(
+                    "内存空闲，等待进程已装入: " + req.getName()
+                            + " (PID: " + loaded.getPcb().getPid() + ", 占用 " + req.getMemorySize() + " B)"
+            );
+            admitted++;
+        }
+        return admitted;
+    }
+
+    /**
+     * 整理内存碎片并尝试装入等待中的进程
+     */
+    public synchronized int defragmentMemoryAndAdmit()
+    {
+        memoryManager.defragment();
+        return tryAdmitWaitingProcesses();
+    }
+
+    /**
      * 终止系统中所有用户进程（保留闲逛进程）
-     * 执行逻辑：遍历进程副本列表，逐个终止（避免遍历原列表时修改导致的并发异常）
+     * 执行逻辑：先清空等待队列，再遍历进程副本列表逐个终止
      */
     public synchronized void terminateAllProcesses()
     {
+        waitingMemoryQueue.clear();
         // 创建进程列表副本，避免遍历过程中修改原列表引发ConcurrentModificationException
         List<Process> copy = new ArrayList<>(processes);
         for (Process p : copy) terminateProcess(p.getPcb().getPid());
@@ -281,77 +396,81 @@ public class ProcessManager
     }
 
     /**
-     * 执行CPU上下文切换（核心调度方法）
-     * 作用：将当前运行进程切换为目标进程，保证CPU执行权的平稳交接
+     * 执行CPU上下文切换（保存旧进程现场 → 切换新进程 → 恢复新进程现场）
      * @param nextProcess 要切换到的目标进程
      */
     public synchronized void contextSwitch(Process nextProcess) {
-        // 步骤1：处理当前运行的进程（非闲逛进程、未终止）
+        CPU cpu = Kernel.getInstance() != null ? Kernel.getInstance().getCPU() : null;
+
+        // 步骤1：保存当前进程现场并处理队列去向
         if (running != null && running != idleProcess && running.getPcb().getState() != ProcessState.TERMINATED) {
-            // 将当前进程状态设为就绪
+            if (cpu != null) cpu.saveContext(running.getPcb());
             running.ready();
-            // 放回就绪队列，等待下次调度
             readyQueue.add(running);
+        } else if (running == idleProcess && cpu != null) {
+            cpu.saveContext(idleProcess.getPcb());
         }
 
-        // 步骤2：切换到新进程
+        // 步骤2：切换到新进程并恢复现场
         running = nextProcess;
         if (running != null) {
-            // 设置新进程状态为运行
             running.run();
-            // 重置新进程的时间片（重新开始计时）
             running.getPcb().resetTimeSlice();
+            if (cpu != null) cpu.restoreContext(running.getPcb());
         }
     }
 
-
-
     /**
-     * 调度核心逻辑（选择下一个要运行的进程）
-     * 执行流程：1. 优先级老化 → 2. 处理当前运行进程 → 3. 选择下一个进程（就绪队列优先，无则执行闲逛进程）
+     * 调度核心逻辑（默认按 PDF 要求执行 FIFO 时间片轮转 RR，支持切换优先级老化）
      */
     public synchronized void scheduleNext()
     {
-        // 步骤1：优先级老化机制（提升长期等待进程的优先级，避免饥饿）
-        // 遍历就绪队列，为每个等待的进程增加等待时间（间接提升优先级）
-        for (Process p : readyQueue) p.getPcb().incrementWaitingTime();
+        CPU cpu = Kernel.getInstance() != null ? Kernel.getInstance().getCPU() : null;
 
-        // 步骤2：处理当前运行的进程（非闲逛进程、仍处于运行态）
-        if (running != null && running != idleProcess && running.getPcb().getState() == ProcessState.RUNNING) {
-            // 将当前进程设为就绪状态
-            running.ready();
-            // 放回就绪队列
-            readyQueue.add(running);
+        // 步骤1：如采用优先级老化策略，提升就绪队列等待进程的动态优先级
+        if (schedulingPolicy == SchedulingPolicy.PRIORITY_AGING) {
+            for (Process p : readyQueue) p.getPcb().incrementWaitingTime();
         }
 
-        // 步骤3：无就绪进程时，执行闲逛进程
+        // 步骤2：保存当前运行进程现场（非闲逛进程且仍为运行态时放回就绪队列尾部）
+        if (running != null && running != idleProcess && running.getPcb().getState() == ProcessState.RUNNING) {
+            if (cpu != null) cpu.saveContext(running.getPcb());
+            running.ready();
+            readyQueue.add(running);
+        } else if (running == idleProcess && cpu != null) {
+            cpu.saveContext(idleProcess.getPcb());
+        }
+
+        // 步骤3：就绪队列为空时，切换至闲逛进程并恢复其现场
         if (readyQueue.isEmpty()) {
             running = idleProcess;
-            // 为了UI显示一致，将闲逛进程设为运行态
             if (running != null) {
                 running.getPcb().setState(ProcessState.RUNNING);
+                if (cpu != null) cpu.restoreContext(running.getPcb());
             }
             return;
         }
 
-        // 步骤4：从就绪队列中选择优先级最高的进程
-        // 按进程优先级（数值越大优先级越高）排序，取最大值
-        Process next = readyQueue.stream()
-                .max(Comparator.comparingInt(p -> p.getPcb().getPriority()))
-                .orElse(null);
+        // 步骤4：选择下一个进程（默认 RR 取队首；可选优先级老化取最高优先级）
+        Process next;
+        if (schedulingPolicy == SchedulingPolicy.ROUND_ROBIN) {
+            next = readyQueue.remove(0);
+        } else {
+            next = readyQueue.stream()
+                    .max(Comparator.comparingInt(p -> p.getPcb().getPriority()))
+                    .orElse(null);
+            if (next != null) {
+                readyQueue.remove(next);
+            }
+        }
 
-        // 步骤5：调度选中的进程
+        // 步骤5：切换为运行态、重置时间片=6，并恢复现场到 CPU 寄存器
         if (next != null) {
-            // 从就绪队列移除该进程（避免重复调度）
-            readyQueue.remove(next);
-            // 设置为当前运行进程
             running = next;
-            // 设为运行状态
             running.run();
-            // 重置时间片
             running.getPcb().resetTimeSlice();
-            // 重置等待时间（优先级老化值归零）
             running.getPcb().resetWaitingTime();
+            if (cpu != null) cpu.restoreContext(running.getPcb());
         }
     }
 

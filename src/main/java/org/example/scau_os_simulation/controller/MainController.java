@@ -26,9 +26,13 @@ import org.example.scau_os_simulation.device.Device;
 import org.example.scau_os_simulation.device.DeviceRequest;
 import org.example.scau_os_simulation.device.DeviceType;
 import org.example.scau_os_simulation.filesystem.Directory;
+import org.example.scau_os_simulation.filesystem.FCB;
 import org.example.scau_os_simulation.filesystem.File;
+import org.example.scau_os_simulation.filesystem.FileSystem;
+import org.example.scau_os_simulation.kernel.CPU;
 import org.example.scau_os_simulation.kernel.Kernel;
 import org.example.scau_os_simulation.kernel.MemoryManager;
+import org.example.scau_os_simulation.kernel.ProcessManager;
 import org.example.scau_os_simulation.memory.MemoryBlock;
 import org.example.scau_os_simulation.performance.PerformanceChartFX;
 import org.example.scau_os_simulation.performance.PerformanceMonitor;
@@ -71,7 +75,9 @@ public class MainController implements Initializable {
     @FXML private FlowPane desktopArea;
     /** 底部任务栏：存放开始按钮、时间、已打开窗口的标签 */
     @FXML private HBox taskBarApps;
-    /** 系统时间显示标签 */
+    /** 模拟系统时钟显示标签 */
+    @FXML private Label simClockLabel;
+    /** 宿主机时间显示标签 */
     @FXML private Label systemClockLabel;
     /** "开始"菜单按钮 */
     @FXML private Button startMenuBtn;
@@ -88,9 +94,12 @@ public class MainController implements Initializable {
     // --- 工具栏控制按钮 (功能区) ---
     @FXML private Button startSystemBtn, stopSystemBtn;          // 系统启停
     @FXML private Button createProcessBtn, terminateProcessBtn;  // 进程控制
+    @FXML private ComboBox<String> schedulingPolicyCombo;        // 调度策略切换
+    @FXML private CheckBox autoCreateCheckBox;                   // 随机到达开关
     @FXML private Button defragmentBtn;                          // 内存整理
     @FXML private Button createFileBtn, createDirectoryBtn;      // 文件创建
     @FXML private Button deleteFileBtn, copyFileBtn, pasteFileBtn; // 文件操作
+    @FXML private Button formatDiskBtn;                          // 磁盘格式化
     @FXML private Button searchFileBtn;                          // 文件搜索
 
 
@@ -121,7 +130,7 @@ public class MainController implements Initializable {
     @FXML private TableColumn<PCB, Number> priorityColumn;
     /** 内存基址列：显示进程在物理内存中的起始地址 */
     @FXML private TableColumn<PCB, Number> memoryAddressColumn;
-    /** 内存大小列：显示进程占用的内存块大小 (KB) */
+    /** 内存大小列：显示进程占用的内存块大小 (B) */
     @FXML private TableColumn<PCB, Number> memorySizeColumn;
 
     /** 进程名称列：显示用户定义的进程名 (如 "计算型_A") */
@@ -136,13 +145,8 @@ public class MainController implements Initializable {
     @FXML private TableColumn<PCB, Number> timeSliceColumn, totalRemainingTimeColumn;
 
 
-    /** * CPU 状态显示面板
-     * runningPidLabel: 当前占用 CPU 的进程 ID
-     * irLabel: 指令寄存器 (IR)，显示当前正在执行的指令内容
-     * axLabel: 通用寄存器 (AX)，显示运算结果或临时变量
-     * tsLabel: 全局时间片计数器状态
-     */
-    @FXML private Label runningPidLabel, irLabel, axLabel, tsLabel;
+    /** * CPU 状态显示面板 */
+    @FXML private Label cpuClockLabel, runningPidLabel, irLabel, axLabel, pcLabel, pswLabel, tsLabel, pcbSlotLabel;
 
     /** * 调度队列视图
      * readyQueueListView: 就绪队列，显示等待 CPU 的进程 (PID + 优先级)
@@ -162,7 +166,7 @@ public class MainController implements Initializable {
     @FXML private ListView<String> outputListView;
 
     /** * 操作日志
-     * 记录关键系统事件 (如 "进程创建 PID=1", "分配内存 64KB")，用于审计和调试
+     * 记录关键系统事件 (如 "进程创建 PID=1", "分配内存 41 B")，用于审计和调试
      */
     @FXML private ListView<String> operationLogListView;
 
@@ -178,10 +182,12 @@ public class MainController implements Initializable {
     @FXML private ProgressBar cpuUtilizationBar;// CPU 实时利用率
     @FXML private ProgressBar systemLoadBar;    // 系统平均负载
 
-    /** 文本标签：显示具体的数值信息 (如 "1024KB / 2048KB") */
+    /** 文本标签：显示具体的数值信息 (如 "201 B / 512 B") */
     @FXML private Label memoryInfoLabel;
     @FXML private Label diskInfoLabel;
+    @FXML private Label diskPartitionLabel;
     @FXML private Label fragmentationLabel;     // 内存碎片率显示
+    @FXML private Label maxFreeBlockLabel;      // 最大连续空闲块大小
 
     /** 性能统计指标 (Dashboard Metrics) */
     @FXML private Label cpuUtilizationLabel, systemLoadLabel; // 实时值
@@ -194,21 +200,19 @@ public class MainController implements Initializable {
     // [D] 内存管理视图 (Memory Management)
     // ---------------------------------------------------------
 
-    /** * 内存块分配表
-     * 展示物理内存中每一个已分配块的详细信息 (起始地址、大小、所属进程)
-     */
-    @FXML private TableView<MemoryBlock> memoryBlockTableView;
-    @FXML private TableColumn<MemoryBlock, Number> startAddressColumn; // 块起始物理地址
-    @FXML private TableColumn<MemoryBlock, Number> blockSizeColumn;    // 块大小
-    @FXML private TableColumn<MemoryBlock, String> processColumn;      // 占用该块的 PID
+    /** * 内存块分配表（展示完整链表分区节点） */
+    @FXML private TableView<MemoryManager.PartitionNode> memoryBlockTableView;
+    @FXML private TableColumn<MemoryManager.PartitionNode, String> startAddressColumn; // 分区起始物理地址
+    @FXML private TableColumn<MemoryManager.PartitionNode, Number> blockSizeColumn;    // 分区大小
+    @FXML private TableColumn<MemoryManager.PartitionNode, String> processColumn;      // 状态 / 归属进程 PID
 
     /** * 内存可视化画布 (核心组件)
-     * 动态绘制彩色条带：红色代表系统进程，蓝色代表用户进程，白色代表空闲
-     * 高度直观地展示内存碎片化情况
+     * 动态绘制彩色条带：按不同进程 PID 区分颜色，浅灰代表空闲分区
+     * 高度直观地展示 512B 用户区内存碎片化情况
      */
     @FXML private Pane memoryVisualizationPane;
 
-    /** 内存刻度尺：在可视化条带上方绘制地址刻度 (0, 64K, 128K...) */
+    /** 内存刻度尺：在可视化条带下方绘制字节地址刻度 (0, 64, 128 ... 512) */
     @FXML private Pane memoryRulerPane;
 
 
@@ -321,7 +325,31 @@ public class MainController implements Initializable {
         // 9. 初始化桌面环境组件
         initDesktop();   // 创建桌面图标
         initStartMenu(); // 创建开始菜单
-        startClock();    // 启动右上角时钟
+        startClock();    // 启动右下角时钟
+
+        // 9.5 初始化进程调度策略与随机到达开关
+        if (schedulingPolicyCombo != null) {
+            schedulingPolicyCombo.setItems(FXCollections.observableArrayList(
+                    "时间片轮转 (RR, q=6)",
+                    "优先级 + 老化"
+            ));
+            schedulingPolicyCombo.setValue("时间片轮转 (RR, q=6)");
+            schedulingPolicyCombo.valueProperty().addListener((obs, oldVal, newVal) -> {
+                if ("优先级 + 老化".equals(newVal)) {
+                    kernel.getProcessManager().setSchedulingPolicy(ProcessManager.SchedulingPolicy.PRIORITY_AGING);
+                } else {
+                    kernel.getProcessManager().setSchedulingPolicy(ProcessManager.SchedulingPolicy.ROUND_ROBIN);
+                }
+            });
+        }
+        if (autoCreateCheckBox != null && kernel.getScheduler() != null) {
+            autoCreateCheckBox.setSelected(kernel.getScheduler().isAutoCreateEnabled());
+            autoCreateCheckBox.selectedProperty().addListener((obs, oldVal, newVal) -> {
+                if (kernel.getScheduler() != null) {
+                    kernel.getScheduler().setAutoCreateEnabled(newVal);
+                }
+            });
+        }
 
         // 10. 执行第一次全量视图刷新
         updateAllViews();
@@ -344,6 +372,9 @@ public class MainController implements Initializable {
         // 14. 【核心循环】启动 UI 定时刷新任务 (500ms 间隔)
         // 注意：数据读取在后台线程，UI 更新必须包裹在 Platform.runLater 中
         uiExec.scheduleAtFixedRate(() -> Platform.runLater(() -> {
+            if (simClockLabel != null && kernel != null) {
+                simClockLabel.setText("⏱ 系统时钟: " + kernel.getSystemClock());
+            }
             updateProcessView();      // 刷新进程列表、CPU 状态
             updateMemoryView();       // 刷新内存条带、碎片率
             updateDeviceView();       // 刷新设备状态、等待队列
@@ -625,7 +656,7 @@ public class MainController implements Initializable {
 
             int rawStep = totalMemorySize / maxLabels;
             int step = 64;
-            while (step < rawStep) step += 64; // 64KB 对齐
+            while (step < rawStep) step += 64; // 64B 对齐
 
             for (int addr = 0; addr <= totalMemorySize; addr += step) {
                 double x = ((double) addr / totalMemorySize) * paneWidth;
@@ -1152,10 +1183,14 @@ public class MainController implements Initializable {
         // [右键菜单]
         ContextMenu contextMenu = new ContextMenu();
         MenuItem editItem = new MenuItem("编辑 / 查看");
+        MenuItem moveItem = new MenuItem("移动 / 重命名");
+        MenuItem attrItem = new MenuItem("属性 / FCB 详情");
         MenuItem deleteItem = new MenuItem("删除");
         editItem.setOnAction(e -> openSelectedFile());
+        moveItem.setOnAction(e -> onMoveSelectedItem());
+        attrItem.setOnAction(e -> onShowPropertiesSelectedItem());
         deleteItem.setOnAction(e -> onDeleteClick());
-        contextMenu.getItems().addAll(editItem, deleteItem);
+        contextMenu.getItems().addAll(editItem, moveItem, attrItem, new SeparatorMenuItem(), deleteItem);
         fileSystemTreeView.setContextMenu(contextMenu);
 
         // 菜单显示前检查系统状态，未启动则禁用菜单项
@@ -1288,6 +1323,7 @@ public class MainController implements Initializable {
         if (deleteFileBtn != null) deleteFileBtn.setDisable(disable);
         if (copyFileBtn != null) copyFileBtn.setDisable(disable);
         if (pasteFileBtn != null) pasteFileBtn.setDisable(disable);
+        if (formatDiskBtn != null) formatDiskBtn.setDisable(disable);
         if (searchFileBtn != null) searchFileBtn.setDisable(disable);
     }
 
@@ -1404,9 +1440,17 @@ public class MainController implements Initializable {
                 org.example.scau_os_simulation.process.Process p = kernel.getProcessManager().createProcess(name, priority, exec);
                 if (p != null) {
                     updateProcessView();   // 刷新界面
+                    updateMemoryView();
                     showInfo("成功", "进程已创建 (占用 " + p.getPcb().getMemorySize() + " B)");
                     win.close();
-                } else showError("失败", "无法创建进程 (可能已达 10 个 PCB 上限或 512B 内存不足)");
+                } else if (kernel.getProcessManager().isLastCreateQueued()) {
+                    updateProcessView();
+                    showInfo("已进入等待队列", kernel.getProcessManager().getLastCreateMessage());
+                    win.close();
+                } else {
+                    String err = kernel.getProcessManager().getLastCreateMessage();
+                    showError("失败", err == null || err.isEmpty() ? "无法创建进程" : err);
+                }
             } else showError("文件错误", "无法加载可执行文件");
         });
 
@@ -1638,11 +1682,118 @@ public class MainController implements Initializable {
     // 13. 工具栏其他功能 (Toolbar Utilities)
     // =================================================================================
 
-    /** [内存整理] 按钮：触发紧凑算法 */
+    /** [格式化] 按钮：调用 formatDisk 清空数据区与目录树 */
+    @FXML protected void onFormatDiskClick() {
+        showInternalConfirm("确认格式化", "格式化将清空模拟磁盘上的所有文件与子目录（保留 FAT 与根目录），确定继续吗？", () -> {
+            if (kernel.getFileSystemManager().formatDisk()) {
+                updateFileSystemView();
+                showInfo("格式化完成", "模拟磁盘已格式化（可用数据块: "
+                        + kernel.getFileSystemManager().getFileSystem().getFreeDataBlocks() + "/250）。");
+            } else {
+                String err = kernel.getFileSystemManager().getLastError();
+                showError("格式化失败", err.isEmpty() ? "未知错误" : err);
+            }
+        });
+    }
+
+    /** 右键菜单：移动 / 重命名选中文件或目录 */
+    private void onMoveSelectedItem() {
+        TreeItem<String> selectedItem = fileSystemTreeView.getSelectionModel().getSelectedItem();
+        if (selectedItem == null) return;
+        String srcPath = buildPathFromTree(selectedItem);
+        if ("/".equals(srcPath)) {
+            showError("无法移动", "根目录不可移动或重命名。");
+            return;
+        }
+        showInternalInput("移动 / 重命名", "将 '" + srcPath + "' 移动或重命名为（须符合 3+1 命名）：", srcPath, destPath -> {
+            if (destPath == null || destPath.trim().isEmpty()) return;
+            if (kernel.getFileSystemManager().move(srcPath, destPath.trim())) {
+                updateFileSystemView();
+                showInfo("移动成功", "已移动至: " + destPath.trim());
+            } else {
+                String err = kernel.getFileSystemManager().getLastError();
+                showError("移动失败", err.isEmpty() ? "无法移动目标。" : err);
+            }
+        });
+    }
+
+    /** 右键菜单：查看 8B FCB 详情并修改 R/S/E 文件属性 */
+    private void onShowPropertiesSelectedItem() {
+        TreeItem<String> selectedItem = fileSystemTreeView.getSelectionModel().getSelectedItem();
+        if (selectedItem == null) return;
+        String path = buildPathFromTree(selectedItem);
+        if ("/".equals(path)) {
+            var fs = kernel.getFileSystemManager().getFileSystem();
+            showInfo("根目录属性", "路径: /\n固定盘块: #" + FileSystem.ROOT_DIR_BLOCK + "\n最大目录项: " + FCB.ROOT_MAX_ENTRIES + " 项");
+            return;
+        }
+        Object node = kernel.getFileSystemManager().getObjectByPath(path);
+        if (node == null) return;
+
+        boolean isFile = (node instanceof File);
+        byte attr = isFile ? ((File) node).getAttribute() : ((Directory) node).getAttribute();
+        int startBlk = isFile ? ((File) node).getStartBlock() : ((Directory) node).getStartBlock();
+        int actualLen = isFile ? ((File) node).getActualLength() : ((Directory) node).getChildren().size() * FCB.FCB_SIZE;
+        List<Integer> chain = kernel.getFileSystemManager().getFileSystem().getBlockChain(startBlk);
+
+        VBox box = new VBox(10);
+        box.setPadding(new Insets(16));
+        box.getChildren().addAll(
+                new Label("路径: " + path),
+                new Label("8B FCB 首块号: #" + startBlk + "   |   盘块链: " + chain),
+                new Label((isFile ? "实际长度: " : "目录项字节: ") + actualLen + " B   |   占用盘块: " + chain.size() + " 块"),
+                new Label("当前属性: [" + FCB.formatAttributes(attr) + "]")
+        );
+
+        CheckBox readOnlyCb = new CheckBox("只读保护 (R)");
+        readOnlyCb.setSelected((attr & FCB.ATTR_READ_ONLY) != 0);
+        CheckBox systemCb = new CheckBox("系统保护 (S)");
+        systemCb.setSelected((attr & FCB.ATTR_SYSTEM) != 0);
+        CheckBox execCb = new CheckBox("可执行 (E)");
+        execCb.setSelected((attr & FCB.ATTR_EXEC) != 0);
+        execCb.setDisable(!isFile);
+
+        HBox checks = new HBox(12, readOnlyCb, systemCb, execCb);
+        Button saveBtn = new Button("应用属性");
+        Button closeBtn = new Button("关闭");
+        HBox btns = new HBox(10, saveBtn, closeBtn);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+        box.getChildren().addAll(new Separator(), new Label("修改文件属性 (change):"), checks, btns);
+
+        InternalWindow win = new InternalWindow("FCB 属性详情: " + selectedItem.getValue(), box, 420, 270);
+        double x = (desktopArea.getWidth() - 420) / 2;
+        double y = (desktopArea.getHeight() - 270) / 2;
+        win.setLayoutX(x > 0 ? x : 120);
+        win.setLayoutY(y > 0 ? y : 120);
+
+        closeBtn.setOnAction(e -> win.close());
+        saveBtn.setOnAction(e -> {
+            String spec = (readOnlyCb.isSelected() ? "+r " : "-r ")
+                    + (systemCb.isSelected() ? "+s " : "-s ")
+                    + (isFile ? (execCb.isSelected() ? "+e" : "-e") : "");
+            if (kernel.getFileSystemManager().changeFileAttribute(path, spec)) {
+                updateFileSystemView();
+                win.close();
+                showInfo("属性已更新", path + " 属性修改成功。");
+            } else {
+                String err = kernel.getFileSystemManager().getLastError();
+                showError("修改失败", err.isEmpty() ? "属性更新失败。" : err);
+            }
+        });
+
+        windowLayer.getChildren().add(win);
+        win.toFront();
+    }
+
+    /** [内存整理] 按钮：触发紧凑算法并尝试唤醒等待内存的进程 */
     @FXML protected void onDefragmentClick() {
-        kernel.getMemoryManager().defragment();
+        int admitted = kernel.getProcessManager().defragmentMemoryAndAdmit();
         updateMemoryView();
-        showInfo("内存整理完成", "内存碎片整理已完成。");
+        updateProcessView();
+        String msg = admitted > 0
+                ? "内存碎片整理已完成，并已装入 " + admitted + " 个等待进程。"
+                : "内存碎片整理已完成。";
+        showInfo("内存整理完成", msg);
     }
 
     // 剪贴板快捷键的 FXML 绑定
@@ -1843,21 +1994,69 @@ public class MainController implements Initializable {
         // 刷新表格数据
         processTableView.getItems().setAll(kernel.getProcessManager().getProcesses().stream().map(org.example.scau_os_simulation.process.Process::getPcb).toList());
 
-        // 刷新队列列表 (简略信息)
-        readyQueueListView.getItems().setAll(kernel.getProcessManager().getReadyQueue().stream().map(p -> "PID: " + p.getPcb().getPid() + " (优先级: " + p.getPcb().getPriority() + ")").toList());
-        blockedQueueListView.getItems().setAll(kernel.getProcessManager().getBlockedQueue().stream().map(p -> "PID: " + p.getPcb().getPid()).toList());
+        // 刷新队列列表 (含阻塞原因与剩余/等待时长)
+        readyQueueListView.getItems().setAll(kernel.getProcessManager().getReadyQueue().stream()
+                .map(p -> "PID: " + p.getPcb().getPid() + " (" + p.getPcb().getName() + ", 余时: " + p.getPcb().getTimeSlice() + ")")
+                .toList());
+        List<String> blockedItems = new ArrayList<>();
+        for (org.example.scau_os_simulation.process.Process p : kernel.getProcessManager().getBlockedQueue()) {
+            blockedItems.add(formatBlockedProcessItem(p));
+        }
+        for (org.example.scau_os_simulation.kernel.ProcessManager.PendingProcess req : kernel.getProcessManager().getWaitingMemoryQueue()) {
+            blockedItems.add("[等内存] " + req.getName() + " (" + req.getMemorySize() + " B)");
+        }
+        blockedQueueListView.getItems().setAll(blockedItems);
 
-        // 刷新 CPU 状态栏
+        // 刷新 CPU 状态栏（优先展示全局 CPU 寄存器 IR/AX/PC/PSW 与系统时钟、PCB 槽位）
+        if (cpuClockLabel != null) {
+            cpuClockLabel.setText(String.valueOf(kernel.getSystemClock()));
+        }
+        if (pcbSlotLabel != null) {
+            int freeSlots = kernel.getProcessManager().getFreePcbCount();
+            int usedSlots = ProcessManager.MAX_PCB_COUNT - freeSlots;
+            pcbSlotLabel.setText(usedSlots + " / " + ProcessManager.MAX_PCB_COUNT + " (空闲 " + freeSlots + ")");
+        }
         org.example.scau_os_simulation.process.Process running = kernel.getProcessManager().getRunning();
+        CPU cpu = kernel.getCPU();
         if (running != null) {
             PCB pcb = running.getPcb();
-            runningPidLabel.setText("运行中PID: " + pcb.getPid());
-            irLabel.setText("IR: " + pcb.getIr());
-            axLabel.setText("AX: " + pcb.getAx());
-            tsLabel.setText("时间片: " + kernel.getTimeSlice());
+            runningPidLabel.setText("运行中PID: " + (pcb.getPid() == -1 ? "IDLE(-1)" : pcb.getPid()));
+            irLabel.setText(cpu != null ? cpu.getIr() : pcb.getIr());
+            axLabel.setText(String.valueOf(cpu != null ? cpu.getAx() : pcb.getAx()));
+            if (pcLabel != null) pcLabel.setText(String.valueOf(cpu != null ? cpu.getPc() : pcb.getPc()));
+            if (pswLabel != null) pswLabel.setText(cpu != null ? cpu.getPswDisplay() : "000");
+            tsLabel.setText(String.valueOf(kernel.getTimeSlice()));
         } else {
             runningPidLabel.setText("运行中PID: 无");
+            irLabel.setText("-");
+            axLabel.setText("0");
+            if (pcLabel != null) pcLabel.setText("0");
+            if (pswLabel != null) pswLabel.setText(cpu != null ? cpu.getPswDisplay() : "000");
+            tsLabel.setText("-");
         }
+    }
+
+    private String formatBlockedProcessItem(org.example.scau_os_simulation.process.Process p) {
+        int pid = p.getPcb().getPid();
+        String reason = p.getPcb().getBlockReason();
+        if (kernel.getDeviceManager() != null) {
+            for (Device d : kernel.getDeviceManager().getAllDevices()) {
+                if (d.isInUse() && d.getUsedByPid() == pid) {
+                    return "PID: " + pid + " | 设备" + d.getName() + " (余 " + d.getRemainingTime() + "s)";
+                }
+            }
+            for (DeviceType t : DeviceType.values()) {
+                for (DeviceRequest req : kernel.getDeviceManager().getWaitingQueue(t)) {
+                    if (req.getPid() == pid) {
+                        return "PID: " + pid + " | 排队等" + t.name() + " (需 " + req.getExecutionTime() + "s)";
+                    }
+                }
+            }
+        }
+        if (reason != null && !reason.isEmpty()) {
+            return "PID: " + pid + " | " + reason;
+        }
+        return "PID: " + pid;
     }
 
     /** * 刷新内存视图
@@ -1876,10 +2075,13 @@ public class MainController implements Initializable {
         memoryUsageBar.setProgress(usage);
         memoryInfoLabel.setText(String.format("已用: %d B / 总量: %d B", usedMemory, totalMemory));
 
-        memoryBlockTableView.getItems().setAll(memoryManager.getAllocatedBlocks());
+        memoryBlockTableView.getItems().setAll(memoryManager.getPartitionTable());
 
         double fragmentationRate = memoryManager.getFragmentationRate();
         fragmentationLabel.setText(String.format("碎片率: %.2f%%", fragmentationRate * 100));
+        if (maxFreeBlockLabel != null) {
+            maxFreeBlockLabel.setText("最大连续空闲: " + memoryManager.getMaxFreeBlockSize() + " B");
+        }
 
         updateMemoryVisualization(); // 关键：更新彩色条带
     }
@@ -1947,6 +2149,20 @@ public class MainController implements Initializable {
             if (diskUsageBar != null) diskUsageBar.setProgress(usage);
             if (diskInfoLabel != null) {
                 diskInfoLabel.setText(String.format("已用: %d/%d 块 (%d B / %d B)", usedBlocks, totalBlocks, usedBytes, totalBytes));
+            }
+            if (diskPartitionLabel != null) {
+                StringBuilder partDesc = new StringBuilder();
+                for (FileSystem.Partition part : fs.getPartitions()) {
+                    if (partDesc.length() > 0) partDesc.append(" | ");
+                    partDesc.append(part.getName())
+                            .append(part.isActive() ? "*" : "")
+                            .append("[")
+                            .append(part.getStartBlock())
+                            .append("..")
+                            .append(part.getEndBlock())
+                            .append("]");
+                }
+                diskPartitionLabel.setText(partDesc.toString());
             }
             updateDiskBlockGrid(fs);
         }
@@ -2124,18 +2340,36 @@ public class MainController implements Initializable {
         memoryAddressColumn.setCellValueFactory(cellData -> cellData.getValue().memoryAddressProperty());
         memorySizeColumn.setCellValueFactory(cellData -> cellData.getValue().memorySizeProperty());
 
-        // 内存块表绑定
-        startAddressColumn.setCellValueFactory(cellData -> cellData.getValue().startAddressProperty());
-        blockSizeColumn.setCellValueFactory(cellData -> cellData.getValue().sizeProperty());
+        // 内存链表分区表绑定（展示所有空闲与已分配分区节点）
+        startAddressColumn.setCellValueFactory(cellData -> {
+            int addr = cellData.getValue().getStartAddress();
+            return new javafx.beans.property.SimpleStringProperty(String.format("0x%03X (%d)", addr, addr));
+        });
+        blockSizeColumn.setCellValueFactory(cellData -> new javafx.beans.property.SimpleIntegerProperty(cellData.getValue().getSize()));
         processColumn.setCellValueFactory(cellData -> {
-            int pid = findProcessIdForMemoryBlock(cellData.getValue());
-            return new javafx.beans.property.SimpleStringProperty(pid >= 0 ? String.valueOf(pid) : "N/A");
+            MemoryManager.PartitionNode node = cellData.getValue();
+            if (node.isFree() || node.getAllocatedBlock() == null) {
+                return new javafx.beans.property.SimpleStringProperty("空闲 (Free)");
+            }
+            int pid = findProcessIdForMemoryBlock(node.getAllocatedBlock());
+            return new javafx.beans.property.SimpleStringProperty(pid >= 0 ? "PID " + pid : "已分配");
         });
 
-        // 设备表绑定
-        deviceTypeColumn.setCellValueFactory(cellData -> new javafx.beans.property.SimpleStringProperty(cellData.getValue().getType().toString()));
+        // 设备表绑定（展示具体设备编号如 A1/A2/B1..C3）
+        deviceTypeColumn.setCellValueFactory(cellData -> new javafx.beans.property.SimpleStringProperty(cellData.getValue().getName()));
         deviceInUseColumn.setCellValueFactory(cellData -> new javafx.beans.property.SimpleStringProperty(cellData.getValue().isBusy() ? "是" : "否"));
         devicePidColumn.setCellValueFactory(cellData -> new javafx.beans.property.SimpleIntegerProperty(cellData.getValue().getCurrentUserPid()));
+        devicePidColumn.setCellFactory(col -> new TableCell<>() {
+            @Override
+            protected void updateItem(Number item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                } else {
+                    setText(item.intValue() < 0 ? "-" : String.valueOf(item.intValue()));
+                }
+            }
+        });
         deviceRemainColumn.setCellValueFactory(cellData -> new javafx.beans.property.SimpleIntegerProperty(cellData.getValue().getRemainingTime()));
 
         // 等待队列表绑定
@@ -2152,8 +2386,10 @@ public class MainController implements Initializable {
 
     /** 辅助：反向查找占用某内存块的 PID */
     private int findProcessIdForMemoryBlock(MemoryBlock block) {
+        if (block == null) return -1;
         for (org.example.scau_os_simulation.process.Process p : kernel.getProcessManager().getProcesses()) {
-            if (p.getPcb().getMemoryAddress() == block.getStartAddress() && p.getPcb().getMemorySize() == block.getSize()) {
+            if (p.getPcb().getMemoryBlock() == block
+                    || (p.getPcb().getMemoryAddress() == block.getStartAddress() && p.getPcb().getMemorySize() == block.getSize())) {
                 return p.getPcb().getPid();
             }
         }

@@ -8,6 +8,7 @@ package org.example.scau_os_simulation.device;
 public class Device
 {
     private final DeviceType type;
+    private final String name;
     private boolean inUse;
     private int usedByPid;
     private int remainingTime;
@@ -18,10 +19,27 @@ public class Device
      */
     public Device(DeviceType type)
     {
+        this(type, type.name());
+    }
+
+    /**
+     * 构造带标识名称的设备实例（如 A1、A2、B1...）
+     */
+    public Device(DeviceType type, String name)
+    {
         this.type = type;
+        this.name = (name == null || name.isBlank()) ? type.name() : name;
         this.inUse = false;
         this.usedByPid = -1;
         this.remainingTime = 0;
+    }
+
+    /**
+     * 获取设备标识名称
+     */
+    public String getName()
+    {
+        return name;
     }
 
     /**

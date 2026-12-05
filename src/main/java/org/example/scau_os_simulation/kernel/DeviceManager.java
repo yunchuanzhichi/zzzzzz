@@ -29,13 +29,17 @@ public class DeviceManager
      */
     private final Map<DeviceType, Deque<DeviceRequest>> waitQueues = new EnumMap<>(DeviceType.class);
     /**
+     * 设备完成待 CPU 响应的进程 PID 队列（由设备倒计时归零入队，CPU 响应 PSW I/O 中断时取走唤醒）
+     */
+    private final Deque<Integer> completedPids = new ArrayDeque<>();
+    /**
      * 进程管理器：用于更新进程的阻塞/就绪状态与队列
      */
     private final ProcessManager processManager;
 
 
     /**
-     * 构造函数：初始化设备与等待队列
+     * 构造函数：初始化设备与等待队列（PDF 要求：A 2台、B 3台、C 3台，共 8 台）
      */
     public DeviceManager(ProcessManager processManager)
     {
@@ -49,10 +53,15 @@ public class DeviceManager
         waitQueues.put(DeviceType.B, new ArrayDeque<>());
         waitQueues.put(DeviceType.C, new ArrayDeque<>());
 
-        // 【修改后】现在全部改为各 1 台！制造最激烈的竞争！
-        devices.get(DeviceType.A).add(new Device(DeviceType.A));
-        devices.get(DeviceType.B).add(new Device(DeviceType.B));
-        devices.get(DeviceType.C).add(new Device(DeviceType.C));
+        // 按题目规格初始化：A×2、B×3、C×3（共 8 台独占设备）
+        devices.get(DeviceType.A).add(new Device(DeviceType.A, "A1"));
+        devices.get(DeviceType.A).add(new Device(DeviceType.A, "A2"));
+        devices.get(DeviceType.B).add(new Device(DeviceType.B, "B1"));
+        devices.get(DeviceType.B).add(new Device(DeviceType.B, "B2"));
+        devices.get(DeviceType.B).add(new Device(DeviceType.B, "B3"));
+        devices.get(DeviceType.C).add(new Device(DeviceType.C, "C1"));
+        devices.get(DeviceType.C).add(new Device(DeviceType.C, "C2"));
+        devices.get(DeviceType.C).add(new Device(DeviceType.C, "C3"));
     }
 
 
@@ -95,11 +104,12 @@ public class DeviceManager
 
     /**
      * 时间推进
-     * 所有设备 remainingTime 递减；完成时触发进程解阻并尝试分配等待队列。
+     * 所有设备 remainingTime 递减；完成时立即释放设备、尝试分配给等待队列，
+     * 并置 CPU PSW 的 I/O 中断位，等待 CPU() 响应唤醒进程。
      */
     public synchronized void tick()
     {
-        // 时间推进：遍历所有设备，递减占用剩余时间；完成后释放并尝试从等待队列分配
+        boolean hasIoCompletion = false;
         for (DeviceType t : devices.keySet())
         {
             for (Device d : devices.get(t))
@@ -108,12 +118,38 @@ public class DeviceManager
                 if (d.isComplete())
                 {
                     int pid = d.getUsedByPid();   // 记录完成的进程 PID
-                    d.release();                  // 释放设备占用
-                    allocateFromQueue(t);         // 尝试从对应等待队列分配给下一位请求者
-                    processManager.onDeviceComplete(pid); // 使进程解阻并回到就绪队列
+                    d.release();                  // 归零时立即释放设备占用
+                    completedPids.addLast(pid);   // 记录待 I/O 中断唤醒的进程 PID
+                    hasIoCompletion = true;
+                }
+            }
+            // 同类设备全部 tick 后再从等待队列分配，避免新分配设备在同一周期被重复 tick
+            allocateFromQueue(t);
+        }
+
+        if (hasIoCompletion) {
+            CPU cpu = Kernel.getInstance() != null ? Kernel.getInstance().getCPU() : null;
+            if (cpu != null) {
+                cpu.raiseInterrupt(CPU.PSW_IO_INTERRUPT);
+            } else {
+                // 兼容独立测试场景（无 CPU 实例时直接完成唤醒）
+                for (Integer pid : pollCompletedPids()) {
+                    processManager.onDeviceComplete(pid);
                 }
             }
         }
+    }
+
+    /**
+     * 取出所有已完成 I/O 等待、待 CPU 中断唤醒的进程 PID
+     */
+    public synchronized List<Integer> pollCompletedPids()
+    {
+        List<Integer> list = new ArrayList<>(completedPids.size());
+        while (!completedPids.isEmpty()) {
+            list.add(completedPids.pollFirst());
+        }
+        return list;
     }
 
     /**

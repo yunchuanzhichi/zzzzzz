@@ -1,6 +1,8 @@
 package org.example.scau_os_simulation.kernel;
 
+import org.example.scau_os_simulation.process.Executable;
 import org.example.scau_os_simulation.process.Process;
+import java.util.Random;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -45,6 +47,14 @@ public class Scheduler
      * 作用：调用CPU的executeOne()方法执行当前进程的单条指令
      * 初始化方式：动态获取（避免调度器启动时CPU尚未初始化导致空指针）
      */
+    /** 随机到达新进程配置（每隔随机个时钟周期自动从 /sys/exe 选一个可执行文件创建进程） */
+    private static final String[] AUTO_EXEC_FILES = {
+            "p1a.e", "p2a.e", "p3b.e", "p4b.e", "p5c.e", "p6c.e", "p7m.e", "p8d.e"
+    };
+    private final Random random = new Random();
+    private volatile boolean autoCreateEnabled = true;
+    private long nextArrivalClock = -1;
+
     private CPU cpu;
 
     /**
@@ -88,12 +98,24 @@ public class Scheduler
                 // 步骤1：推进系统时钟（每调度一次，时钟+1）
                 systemClock++;
 
-                // 步骤2：动态获取CPU实例（懒加载）
-                // 原因：调度器启动时，Kernel的CPU实例可能尚未初始化，此处动态获取避免空指针
+                // 步骤1.5：按随机时间间隔自动创建新进程（满足 PDF“每隔随机时间产生一个进程”）
+                if (autoCreateEnabled) {
+                    if (nextArrivalClock < 0) {
+                        nextArrivalClock = systemClock + 4 + random.nextInt(9);
+                    } else if (systemClock >= nextArrivalClock) {
+                        tryAutoCreateRandomProcess();
+                        nextArrivalClock = systemClock + 4 + random.nextInt(9);
+                    }
+                }
+
+                // 步骤2：动态获取CPU实例（懒加载）并优先响应挂起的中断（如设备 I/O 中断）
                 if (cpu == null) {
                     if (Kernel.getInstance() != null) {
                         cpu = Kernel.getInstance().getCPU();
                     }
+                }
+                if (cpu != null) {
+                    cpu.handleInterrupts();
                 }
 
                 // -----------------------------------------------------------
@@ -215,5 +237,22 @@ public class Scheduler
      */
     public void wakeUp() {
         // 唤醒方法 (本次修复不需要额外逻辑，定时器会自动轮询)
+    }
+
+    public boolean isAutoCreateEnabled() { return autoCreateEnabled; }
+
+    public void setAutoCreateEnabled(boolean autoCreateEnabled) { this.autoCreateEnabled = autoCreateEnabled; }
+
+    private void tryAutoCreateRandomProcess()
+    {
+        if (Kernel.getInstance() == null || Kernel.getInstance().getFileSystemManager() == null) return;
+        if (processManager.getFreePcbCount() == 0 || processManager.getWaitingMemoryQueue().size() >= 2) return;
+
+        String fileName = AUTO_EXEC_FILES[random.nextInt(AUTO_EXEC_FILES.length)];
+        Executable exec = Kernel.getInstance().getFileSystemManager().loadExecutable("/sys/exe/" + fileName);
+        if (exec != null) {
+            String procName = fileName.endsWith(".e") ? fileName.substring(0, fileName.length() - 2) : fileName;
+            processManager.createProcess(procName, 1, exec);
+        }
     }
 }
